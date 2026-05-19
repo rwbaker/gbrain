@@ -23,6 +23,7 @@ interface RunOpts {
   since?: string;
   lookbackDays?: number;
   sigma?: number;
+  minBaselineDays?: number;
   json?: boolean;
 }
 
@@ -47,6 +48,11 @@ function parseArgs(args: string[]): RunOpts | { help: true } {
       if (Number.isFinite(n) && n > 0) opts.sigma = n;
       continue;
     }
+    if (a === '--min-baseline-days') {
+      const n = parseInt(args[++i] ?? '', 10);
+      if (Number.isFinite(n) && n >= 0) opts.minBaselineDays = n;
+      continue;
+    }
   }
   return opts;
 }
@@ -56,11 +62,13 @@ const HELP = `Usage: gbrain anomalies [options]
 Statistical anomalies in recent page activity, grouped by cohort (tag, type).
 
 Options:
-  --since YYYY-MM-DD   Target day (default: today UTC)
-  --lookback-days N    Baseline window (default 30)
-  --sigma N            Threshold multiplier (default 3.0)
-  --json               JSON output for agents
-  --help, -h           Show this help
+  --since YYYY-MM-DD       Target day (default: today UTC)
+  --lookback-days N        Baseline window (default 30)
+  --sigma N                Threshold multiplier (default 3.0)
+  --min-baseline-days N    Suppress cohorts with fewer than N distinct active
+                           days in the baseline (default 7). Use 0 to disable.
+  --json                   JSON output for agents
+  --help, -h               Show this help
 `;
 
 export async function runAnomalies(engine: BrainEngine, args: string[]): Promise<void> {
@@ -77,6 +85,7 @@ export async function runAnomalies(engine: BrainEngine, args: string[]): Promise
       since: parsed.since,
       lookback_days: parsed.lookbackDays,
       sigma: parsed.sigma,
+      min_baseline_days: parsed.minBaselineDays,
     }, { timeoutMs: 30_000 });
     rows = unpackToolResult<Awaited<ReturnType<BrainEngine['findAnomalies']>>>(raw);
   } else {
@@ -84,6 +93,7 @@ export async function runAnomalies(engine: BrainEngine, args: string[]): Promise
       since: parsed.since,
       lookback_days: parsed.lookbackDays,
       sigma: parsed.sigma,
+      min_baseline_days: parsed.minBaselineDays,
     });
   }
   if (parsed.json) {

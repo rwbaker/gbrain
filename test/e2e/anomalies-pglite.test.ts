@@ -57,8 +57,16 @@ afterAll(async () => {
 });
 
 describe('v0.29 E2E — findAnomalies (Garry test)', () => {
-  test('wedding-tag cohort fires as anomaly with sigma > 3 vs zero baseline', async () => {
-    const rows = await engine.findAnomalies({ since: TODAY, lookback_days: 30, sigma: 3.0 });
+  test('wedding-tag cohort fires as anomaly when guard is disabled', async () => {
+    // The wedding fixture is exactly the Day-1-of-import shape TIM-38 suppresses
+    // by default: 0 active baseline days for the wedding tag. To prove the
+    // legacy detector behavior still works, pass min_baseline_days: 0.
+    const rows = await engine.findAnomalies({
+      since: TODAY,
+      lookback_days: 30,
+      sigma: 3.0,
+      min_baseline_days: 0,
+    });
     const wedding = rows.find(r => r.cohort_kind === 'tag' && r.cohort_value === 'wedding');
     expect(wedding).toBeDefined();
     expect(wedding!.count).toBe(7);
@@ -67,8 +75,12 @@ describe('v0.29 E2E — findAnomalies (Garry test)', () => {
     expect(wedding!.sigma_observed).toBeGreaterThan(3);
   });
 
-  test('returned page_slugs sample contains wedding pages', async () => {
-    const rows = await engine.findAnomalies({ since: TODAY, lookback_days: 30 });
+  test('returned page_slugs sample contains wedding pages (guard disabled)', async () => {
+    const rows = await engine.findAnomalies({
+      since: TODAY,
+      lookback_days: 30,
+      min_baseline_days: 0,
+    });
     const wedding = rows.find(r => r.cohort_kind === 'tag' && r.cohort_value === 'wedding');
     expect(wedding!.page_slugs.length).toBe(7);
     expect(wedding!.page_slugs.every(s => s.startsWith('personal/wedding/'))).toBe(true);
@@ -85,9 +97,9 @@ describe('v0.29 E2E — findAnomalies (Garry test)', () => {
     expect(rows).toEqual([]);
   });
 
-  test('high sigma threshold suppresses borderline cohorts', async () => {
-    const lowRows = await engine.findAnomalies({ since: TODAY, lookback_days: 30, sigma: 0.5 });
-    const highRows = await engine.findAnomalies({ since: TODAY, lookback_days: 30, sigma: 100 });
+  test('high sigma threshold suppresses borderline cohorts (guard disabled)', async () => {
+    const lowRows = await engine.findAnomalies({ since: TODAY, lookback_days: 30, sigma: 0.5, min_baseline_days: 0 });
+    const highRows = await engine.findAnomalies({ since: TODAY, lookback_days: 30, sigma: 100, min_baseline_days: 0 });
     // sigma=100 should suppress every cohort (would need a literally
     // impossible spike to fire). The wedding cohort fires at sigma 3 so
     // there's enough headroom for sigma=0.5 ⊇ sigma=100.
@@ -101,5 +113,26 @@ describe('v0.29 E2E — findAnomalies (Garry test)', () => {
       // not sigma * stddev. Confirm the sigma_observed is finite (no NaN).
       expect(Number.isFinite(weddingHigh.sigma_observed)).toBe(true);
     }
+  });
+});
+
+describe('TIM-38 E2E — Day-1-of-import suppression', () => {
+  test('default min_baseline_days=7 suppresses the wedding cohort', async () => {
+    // Same fixture as the Garry test, but with the default guard active.
+    // The wedding tag has 0 active baseline days (all touches are today), so
+    // it must be suppressed — otherwise we'd report 481σ Day-1 noise.
+    const rows = await engine.findAnomalies({ since: TODAY, lookback_days: 30, sigma: 3.0 });
+    const wedding = rows.find(r => r.cohort_kind === 'tag' && r.cohort_value === 'wedding');
+    expect(wedding).toBeUndefined();
+  });
+
+  test('no cohort with enough baseline → empty array', async () => {
+    // The random pages were spread across 30 days but are not touched today.
+    // Combined with the wedding-tag suppression, the Day-1 result is [].
+    const rows = await engine.findAnomalies({ since: TODAY, lookback_days: 30 });
+    // All returned rows must have at least 7 distinct active days of baseline.
+    // (No way to introspect the baseline from the result, but the wedding/
+    // background fixture intentionally has none — so [] is the contract.)
+    expect(rows).toEqual([]);
   });
 });

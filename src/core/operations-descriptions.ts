@@ -32,7 +32,10 @@ export const FIND_ANOMALIES_DESCRIPTION =
   "or what changed recently. Returns explanatory cohorts (e.g. '15 pages tagged " +
   "wedding touched on 2026-04-28, baseline 0.3/day') so you can speak about " +
   "patterns the user wouldn't have searched for. Cohort kinds: tag, type. " +
-  "Year cohort is deferred to a later release.";
+  "Year cohort is deferred to a later release. Cohorts whose baseline window " +
+  "doesn't yet have `min_baseline_days` distinct days with activity (default 7) " +
+  "are suppressed — so the first week after a fresh import returns [] instead " +
+  "of flagging every cohort at 481σ. Pass `min_baseline_days: 0` to disable.";
 
 export const FIND_EXPERTS_DESCRIPTION =
   "Answers 'who in my brain knows about <topic>'. Returns ranked person/company " +
