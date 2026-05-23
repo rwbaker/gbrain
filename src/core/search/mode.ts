@@ -685,13 +685,18 @@ export function attributeKnob<K extends keyof ModeBundle>(
 // tokenmax-with-reranker write can't be served to a reranker-off lookup.
 // v0.35.6.0   bump 2→3: floor_ratio participates so a floor-on write can't
 // be served to a floor-off lookup (cross-floor contamination, codex T1).
+// TIM-62     bump 3→4: env-driven recency default + env-resolved decay map
+// now change the ranking pipeline output even when the resolved knob set
+// is identical. Bumping the cache version forces all rows to re-key so a
+// pre-TIM-62 write can't be served to a post-TIM-62 reader (recency-tilted
+// ranking would silently match a no-tilt cache row).
 // CDX2-F13 convention: under a version bump, additions are APPEND-ONLY at
 // the end of `parts[]` — reordering existing fields would silently rebuild
 // the hash for every existing row.
 //
 // CDX2-F12 mid-deploy duplicate-row note: because `cacheRowId()` (in
-// src/core/search/query-cache.ts) includes knobsHash, a v=2 process and a
-// v=3 process writing the same `(source_id, query_text)` produce DISTINCT
+// src/core/search/query-cache.ts) includes knobsHash, a v=3 process and a
+// v=4 process writing the same `(source_id, query_text)` produce DISTINCT
 // row IDs. Expect a temporary hit-rate dip + cache-row doubling for hot
 // queries during a rolling deploy. Clears naturally within
 // `cache.ttl_seconds` (default 3600s). The CHANGELOG note covers this.

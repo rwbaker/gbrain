@@ -459,12 +459,20 @@ export async function runPostFusionStages(
   if (opts.recency !== 'off') {
     try {
       const dates = await engine.getEffectiveDates(refs);
-      const { DEFAULT_RECENCY_DECAY, DEFAULT_FALLBACK } = await import('./recency-decay.ts');
+      // TIM-62: switch from DEFAULT_RECENCY_DECAY (shipped defaults only) to
+      // resolveRecencyDecayMap() so GBRAIN_RECENCY_DECAY env overrides and
+      // gbrain.yml's `recency:` section actually reach the boost stage.
+      // Pre-fix, those overrides were honored only by the get_recent_salience
+      // SQL path (pglite-engine.ts) — the hot hybridSearch path silently
+      // ignored them, leaving non-default vault layouts (e.g. PARA-numbered
+      // `20_meetings/`, `90_briefings/`) stuck on the DEFAULT_FALLBACK
+      // half-life of 90d/coeff 0.5 regardless of operator tuning.
+      const { resolveRecencyDecayMap, DEFAULT_FALLBACK } = await import('./recency-decay.ts');
       applyRecencyBoost(
         results,
         dates,
         opts.recency,
-        opts.decayMap ?? DEFAULT_RECENCY_DECAY,
+        opts.decayMap ?? resolveRecencyDecayMap(),
         opts.fallback ?? DEFAULT_FALLBACK,
         Date.now(),
         floorThreshold,
@@ -833,7 +841,23 @@ export async function hybridSearch(
 
   const limit = opts?.limit || resolvedMode.searchLimit;
   const offset = opts?.offset || 0;
-  const innerLimit = Math.min(limit * 2, MAX_SEARCH_LIMIT);
+  // TIM-62: when GBRAIN_RECENCY_DEFAULT lifts recency off the floor, the
+  // post-fusion recency boost can only re-rank what the inner keyword/vector
+  // searches put in the candidate pool. On personal time-bound vaults a
+  // fresh-but-conversational chunk (e.g. a transcript that opens "Hello,
+  // how's it going?") loses the top-K vector race to long curated 1:1 prep
+  // docs, so the transcript chunk never enters the boost stage and recency
+  // tilt is mathematically blocked. Widen the inner candidate pool when the
+  // env-driven recency default is on so transcripts have a chance to surface
+  // before boost runs. Bounded by MAX_SEARCH_LIMIT; user-set opts.recency
+  // (explicit on/strong) gets the same widening so the agent-facing surface
+  // matches the env-driven default.
+  const wantsRecency = Boolean(
+    process.env.GBRAIN_RECENCY_DEFAULT?.trim().match(/^(on|strong)$/i)
+      || (opts?.recency === 'on' || opts?.recency === 'strong')
+  );
+  const innerLimitMul = wantsRecency ? 4 : 2;
+  const innerLimit = Math.min(limit * innerLimitMul, MAX_SEARCH_LIMIT);
 
   // v0.32.x search-lite: classify intent once up front. Drives BOTH the
   // legacy auto-detail / salience / recency suggestions AND the new
@@ -955,12 +979,28 @@ export async function hybridSearch(
     intentWeightingOn && intentWeights.suggestedRecency != null
       ? intentWeights.suggestedRecency
       : null;
-  const recencyMode: 'off' | 'on' | 'strong' =
-    opts?.recency
-    ?? legacyRecency
+  // TIM-62: env-driven baseline recency tilt. For personal time-bound vaults
+  // (TimelyCare, journals, daily-notes brains) the heuristic classifier
+  // returns 'off' for conversational queries lacking explicit temporal
+  // keywords — leaving fresh transcripts behind older rich docs. Honor
+  // GBRAIN_RECENCY_DEFAULT (off|on|strong) ONLY when the heuristic would
+  // otherwise land on 'off'. Caller-explicit opts.recency and the legacy
+  // recencyBoost still win; canonical-pattern queries that the classifier
+  // actively suppressed get a baseline 'on' tilt rather than zero recency
+  // signal. Trim+lowercase so loose strings from env files don't slip past.
+  const envRecencyDefault: 'off' | 'on' | 'strong' | undefined = (() => {
+    const raw = process.env.GBRAIN_RECENCY_DEFAULT?.trim().toLowerCase();
+    if (raw === 'off' || raw === 'on' || raw === 'strong') return raw;
+    return undefined;
+  })();
+  const heuristicRecency: 'off' | 'on' | 'strong' =
+    legacyRecency
     ?? (suggestions.suggestedRecency !== 'off'
         ? suggestions.suggestedRecency
         : (intentRecency ?? suggestions.suggestedRecency));
+  const recencyMode: 'off' | 'on' | 'strong' =
+    opts?.recency
+    ?? (heuristicRecency !== 'off' ? heuristicRecency : (envRecencyDefault ?? heuristicRecency));
   const postFusionOpts: PostFusionOpts = {
     applyBacklinks: true,
     salience: salienceMode,
