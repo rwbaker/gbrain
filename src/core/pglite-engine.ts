@@ -58,6 +58,7 @@ import {
   COLUMN_NAME_REGEX,
   EmbeddingColumnNotRegisteredError,
 } from './search/embedding-column.ts';
+import { normalizeKeywordQuery } from './search/keyword.ts';
 import { hasCJK, escapeLikePattern } from './cjk.ts';
 
 type PGLiteDB = PGlite;
@@ -1533,7 +1534,10 @@ export class PGLiteEngine implements BrainEngine {
     }
 
     // v0.20.0 Cathedral II Layer 10 C1/C2: language + symbol-kind filters.
-    const params: unknown[] = [query, innerLimit, limit, offset];
+    // TIM-66: normalize the FTS-bound query so `/` (which the default text
+    // parser classifies as a `file`-alias token and never matches indexed
+    // text) gets split into ordinary words before websearch_to_tsquery parses.
+    const params: unknown[] = [normalizeKeywordQuery(query), innerLimit, limit, offset];
     let extraFilter = '';
     if (opts?.language) {
       params.push(opts.language);
@@ -1770,7 +1774,10 @@ export class PGLiteEngine implements BrainEngine {
       });
     }
 
-    const params: unknown[] = [query, limit, offset];
+    // TIM-66: same FTS slash-tokenization fix as searchKeyword above —
+    // searchKeywordChunks is the chunk-grain anchor primitive Layer 7 walks
+    // from, so a slash in the query would silently empty the anchor pool too.
+    const params: unknown[] = [normalizeKeywordQuery(query), limit, offset];
     let extraFilter = '';
     if (opts?.language) {
       params.push(opts.language);

@@ -61,6 +61,7 @@ import { resolveBoostMap, resolveHardExcludes } from './search/source-boost.ts';
 import { buildSourceFactorCase, buildHardExcludeClause, buildVisibilityClause, buildRecencyComponentSql, buildBestPerPagePoolCte } from './search/sql-ranking.ts';
 import { DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_DIMENSIONS } from './ai/defaults.ts';
 import { DELETE_BATCH_SIZE } from './engine-constants.ts';
+import { normalizeKeywordQuery } from './search/keyword.ts';
 
 function escapeSqlStringLiteral(value: string): string {
   return value.replace(/'/g, "''");
@@ -1564,7 +1565,12 @@ export class PostgresEngine implements BrainEngine {
     const hardExcludePrefixes = resolveHardExcludes(opts?.exclude_slug_prefixes, opts?.include_slug_prefixes);
     const hardExcludeClause = buildHardExcludeClause('p.slug', hardExcludePrefixes);
 
-    const params: unknown[] = [query];
+    // TIM-66: normalize the FTS-bound query so `/` (a `file`-alias token in
+    // Postgres' default text parser) gets split into ordinary words before
+    // websearch_to_tsquery parses. See src/core/search/keyword.ts for the
+    // detailed rationale; without this the keyword path returns zero hits
+    // on any query containing `/`.
+    const params: unknown[] = [normalizeKeywordQuery(query)];
     let typeClause = '';
     if (type) {
       params.push(type);
@@ -1713,7 +1719,8 @@ export class PostgresEngine implements BrainEngine {
     const hardExcludePrefixes = resolveHardExcludes(opts?.exclude_slug_prefixes, opts?.include_slug_prefixes);
     const hardExcludeClause = buildHardExcludeClause('p.slug', hardExcludePrefixes);
 
-    const params: unknown[] = [query];
+    // TIM-66: same FTS slash-tokenization fix as searchKeyword above.
+    const params: unknown[] = [normalizeKeywordQuery(query)];
     let typeClause = '';
     if (type) {
       params.push(type);
