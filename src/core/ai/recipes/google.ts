@@ -16,6 +16,14 @@ export const google: Recipe = {
       dims_options: [768, 1536, 3072],
       cost_per_1m_tokens_usd: 0.15,
       price_last_verified: '2026-04-20',
+      // TIM-54: Gemini's batchEmbedContents accepts up to 100 inputs per
+      // request, each capped at 2048 tokens (~204K aggregate). Declare a
+      // conservative pre-split budget so the gateway's recursive-halving
+      // safety net actually fires if a batch overshoots, instead of leaving
+      // google as the lone embedding recipe with no batch cap (gateway.ts
+      // warns on recipes missing max_batch_tokens). Matches the
+      // dashscope/zhipu pattern.
+      max_batch_tokens: 30_000,
     },
     expansion: {
       models: ['gemini-2.0-flash', 'gemini-2.0-flash-lite'],
