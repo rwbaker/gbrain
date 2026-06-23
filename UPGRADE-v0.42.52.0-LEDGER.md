@@ -148,3 +148,39 @@ Set `link_resolution.global_basename = true` (or env
 `GBRAIN_LINK_RESOLUTION_GLOBAL_BASENAME=1`) as part of cutover, else bare
 `[[wikilinks]]` resolve to 0 edges. Backup `~/.gbrain/brain.pglite` before
 `apply-migrations` (v120 runs the widen). TIM-106 steps 6–8 are now UNBLOCKED.
+
+---
+
+## CUTOVER COMPLETE — TIM-106 (CTO, 2026-06-23)
+
+The running gbrain is now **v0.42.52.0**. All steps 1–8 done.
+
+- **Backup (step 5/6):** cold tar of the 1.2G brain →
+  `~/.gbrain/brain.pglite.pre-tim106-v0.42-upgrade-20260623T211710Z.tar`
+  (integrity verified). Rollback = restore this tar + `git checkout
+  feat/wikilink-alias-resolution` in the live code dir.
+- **Migrate (step 6):** `apply-migrations --yes` → "All migrations up to date"
+  (orchestrators capped at v0.32.2; brain above the hazard line). v0.42 connect
+  applied 120 idempotent schema steps incl. `v120 links_resolution_type_widen`
+  (TIM-107). No orchestrator migration needed.
+- **Smoke (step 7) against the migrated brain:**
+  - `sources list`: `timelycare-vault` isolated, 1205 pages (real content);
+    `default` federated, 90 pages.
+  - `stats`: 1295 pages / 10340 chunks / 932 links.
+  - Read: `search` + hybrid `query` return correct vault pages.
+  - **Link-graph proof:** dry-run `extract links` for `timelycare-vault` →
+    **"would create 944 links from 1224 pages"** with PARA + `wikilink_basename`
+    targets resolving — confirms the TIM-107 re-port + `global_basename` flag
+    prevent the regression (no ~0/45-edge fallback).
+  - Set `link_resolution.global_basename = true` (persisted in brain config).
+- **Cutover (step 8):** stashed the live dir's original WIP (already ported),
+  removed the `wt-upgrade` worktree, `git checkout
+  chore/upgrade-gbrain-v0.42.52.0` in `/paperclip/instances/default/gbrain/code`,
+  `bun install` (chokidar / fast-check / @types/js-yaml). PATH binary
+  (`/paperclip/.bun/bin/gbrain` → live code dir) now reports **`gbrain
+  0.42.52.0`**; final read smoke via the PATH binary passes.
+
+**Source resolution unchanged for live serving:** the stdio MCP + cron spawn with
+`GBRAIN_SOURCE=timelycare-vault` (see `cron/env.sh` + the `.mcp.json` blocks),
+which takes precedence over the legacy-token floor, so the TIM-51
+`parseLegacyTokenScope` change does not alter live MCP reads.
