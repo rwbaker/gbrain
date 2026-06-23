@@ -90,3 +90,61 @@ index against upstream's reworked extract; set the global_basename flag), tracke
 as a child issue of TIM-106. Patch 2 is ~746 lines and touches the schema, so it
 reconciles alongside the brain migration. Live v0.35.8.0 checkout remains the
 running gbrain until parity is restored.
+
+---
+
+## Status update — TIM-107 (CTO, 2026-06-23): link-resolution re-port DONE
+
+Both link-extraction patches re-ported onto v0.42.52.0. Typecheck clean;
+711 pass / 0 fail across the extract/link/batch/schema/migrate suites + the
+re-ported unit/integration tests; DB-path PARA smoke proves non-zero edges.
+
+### Patch 1 — PARA-numbered dirs (`a17e212a`) → `src/core/link-extraction.ts`
+- `DIR_PATTERN` gains the `\d+_[A-Za-z][A-Za-z0-9_-]*` alternative (PARA dirs:
+  `10_projects`, `20_meetings`, …). `slugifyPath` normalization added to the
+  markdown / qualified-2a / unqualified-2b passes of upstream's restructured
+  `extractEntityRefs`. Generic pass-2c (bare `[[name]]`, #972) left untouched.
+- 6 new PARA cases in `test/link-extraction.test.ts` (133 pass).
+
+### Patch 2 — alias / H1-title fallback (`1082e9f6`) — RECONCILED, not verbatim
+The original 746-line diff predates upstream #972 (basename rework) + TIM-51
+(sourceId threading, already committed `633803fe`). Residual gap = **alias +
+H1-title** only; basename + sourceId are already upstream/done. Re-ported:
+- **`WikilinkAliasIndex` + `deriveTitleFromContent` + `PageAliasFields`** (pure,
+  self-contained) in `link-extraction.ts` — alias→title→basename passes,
+  first-write-wins.
+- **Schema:** `links.resolution_type` CHECK widened to add
+  `path|alias|title|basename` in `pglite-schema.ts`, `schema-embedded.ts`,
+  `schema.sql`; **migration `v120 links_resolution_type_widen`** (NOT the
+  original's v68 — upstream is at v119). `LinkBatchInput.resolution_type` +
+  `LinkRow.resolution_type` (`batch-rows.ts`) threaded into both engines'
+  `jsonb_to_recordset` INSERT (`pglite-engine.ts`, `postgres-engine.ts`).
+- **Wiring:** alias/title fallback consulted in the DB path
+  (`extractLinksFromDB` builds a per-run index; `extractPageLinks`'
+  needsResolution branch + the drifted-candidate post-filter) and the FS path
+  (`extractLinksFromFile` after `resolveSlugAll` miss; index built per-run in
+  `extractLinksFromDir` / `extractForSlugs` / `extractLinksForSlugs` via
+  `buildFsAliasIndex`). `extractMarkdownLinks` now returns `rawTarget`;
+  `resolveSlug` slugifies candidates; `walkMarkdownFiles` no longer skips
+  `_*.md` Obsidian hub pages. `resolution_type` stamped on every FS/DB edge.
+- New `test/extract-wikilink-aliases.test.ts` (17 pass: unit + FS integration
+  for path/alias/title/basename + dangling guard).
+
+### Reconciliation DECISIONS (divergences from the verbatim patches)
+1. **basename stays opt-in.** Upstream #972 gates basename behind
+   `link_resolution.global_basename` (OFF by default). The re-port honors that:
+   the alias index's basename pass is **not** consulted in the extract wiring —
+   only `alias`/`title` (which have no upstream equivalent) are always-on.
+   Basename resolution flows through upstream's `resolveSlugAll`/
+   `resolveBasenameMatches` gated by the flag. This keeps the issue's 3-part
+   framing intact (gap #1 PARA path, gap #2 alias/title, gap #3 the flag) rather
+   than re-introducing always-on basename.
+2. The ported basename integration test sets the flag explicitly (and restores
+   it — config survives `truncateAll`).
+3. Migration number is **v120**, not v68 (upstream advanced to v119).
+
+### Cutover requirement carried back to TIM-106 (step 6/8)
+Set `link_resolution.global_basename = true` (or env
+`GBRAIN_LINK_RESOLUTION_GLOBAL_BASENAME=1`) as part of cutover, else bare
+`[[wikilinks]]` resolve to 0 edges. Backup `~/.gbrain/brain.pglite` before
+`apply-migrations` (v120 runs the widen). TIM-106 steps 6–8 are now UNBLOCKED.
