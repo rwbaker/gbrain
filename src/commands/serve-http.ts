@@ -506,6 +506,17 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
   let bootstrapFromEnv: boolean = resolved.fromEnv;
   const bootstrapHash = createHash('sha256').update(bootstrapToken).digest('hex');
   const suppressBootstrapPrint = options.suppressBootstrapToken === true;
+  // TIM-94: optional stable automation token, distinct from upstream's
+  // GBRAIN_ADMIN_BOOTSTRAP_TOKEN (which replaces the bootstrap token itself).
+  // GBRAIN_ADMIN_TOKEN is a SECOND accepted Bearer for the admin automation
+  // endpoints (sync/dream/briefing-signals/skillpack-check/tool-call) so the
+  // 15-min cron wrappers keep a fixed secret across serve restarts without
+  // depending on the per-start random bootstrap. Compared via safeHexEqual
+  // hash-equality so the timing-safe compare still applies.
+  const envBootstrapToken = (process.env.GBRAIN_ADMIN_TOKEN || '').trim();
+  const envBootstrapHash = envBootstrapToken
+    ? createHash('sha256').update(envBootstrapToken).digest('hex')
+    : '';
   const adminSessions = new Map<string, number>(); // sessionId → expiresAt
 
   // SSE clients for live activity feed
@@ -761,6 +772,21 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
   // v0.40 D15.5: safeHexEqual extracted to src/core/timing-safe.ts so the new
   // /webhooks/github HMAC verifier reuses the same constant-time compare.
   // POST /admin/login — JSON body with token (for programmatic/UI login)
+  // TIM-94: True when the supplied Bearer matches either the per-start
+  // bootstrap token (random, or upstream's GBRAIN_ADMIN_BOOTSTRAP_TOKEN) or
+  // the optional GBRAIN_ADMIN_TOKEN automation secret. Reuses the shared
+  // safeHexEqual (imported from core/timing-safe.ts) for the constant-time
+  // compare — both sides are sha256 hex so lengths always match.
+  function isValidBootstrapBearer(authHeader: string | null | undefined): boolean {
+    if (!authHeader || typeof authHeader !== 'string') return false;
+    const m = authHeader.match(/^Bearer\s+(\S+)$/i);
+    if (!m) return false;
+    const h = createHash('sha256').update(m[1]).digest('hex');
+    if (safeHexEqual(h, bootstrapHash)) return true;
+    if (envBootstrapHash && safeHexEqual(h, envBootstrapHash)) return true;
+    return false;
+  }
+
   app.post('/admin/login', express.json(), (req, res) => {
     const token = req.body?.token;
     if (!token || typeof token !== 'string') {
@@ -832,15 +858,8 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
   // POST /admin/api/issue-magic-link — agent-callable mint endpoint.
   // Auth: Authorization: Bearer <bootstrapToken>. Returns one-time nonce.
   app.post('/admin/api/issue-magic-link', express.json(), (req: Request, res: Response) => {
-    const auth = (req.headers.authorization || '') as string;
-    const m = auth.match(/^Bearer\s+(\S+)$/i);
-    if (!m) {
+    if (!isValidBootstrapBearer(req.headers.authorization)) {
       res.status(401).json({ error: 'Authorization: Bearer <bootstrap-token> required' });
-      return;
-    }
-    const tokenHash = createHash('sha256').update(m[1]).digest('hex');
-    if (!safeHexEqual(tokenHash, bootstrapHash)) {
-      res.status(401).json({ error: 'Invalid bootstrap token' });
       return;
     }
     pruneExpiredNonces();
@@ -1342,6 +1361,461 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     } catch (e) {
       res.status(500).json({ error: e instanceof Error ? e.message : 'Revoke failed' });
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // POST /admin/api/sync — server-side sync trigger (TIM-45)
+  //
+  // Why: `gbrain sync` (CLI) opens its own PGLite engine and fails to acquire
+  // the writer lock while this serve process holds it, so the 15-min cron
+  // could not re-ingest vault changes once serve was running.
+  // sync_brain is `localOnly: true` (filtered out of /mcp), so we expose a
+  // small admin-only HTTP shim that calls performSync on the engine that
+  // is already open in this process — no second PGLite process needed.
+  //
+  // Auth: `Authorization: Bearer <bootstrap-or-GBRAIN_ADMIN_TOKEN>`. Cron
+  // wrappers use the env-bound token so the secret survives restarts.
+  // ---------------------------------------------------------------------------
+  app.post('/admin/api/sync', express.json(), async (req: Request, res: Response) => {
+    if (!isValidBootstrapBearer(req.headers.authorization)) {
+      res.status(401).json({ error: 'Authorization: Bearer <bootstrap-or-admin-token> required' });
+      return;
+    }
+    try {
+      const body = (req.body ?? {}) as {
+        source_id?: string;
+        repo?: string;
+        full?: boolean;
+        no_pull?: boolean;
+        no_embed?: boolean;
+        dry_run?: boolean;
+      };
+      const { performSync } = await import('./sync.ts');
+      const t0 = Date.now();
+      const result = await performSync(engine, {
+        repoPath: body.repo,
+        sourceId: body.source_id,
+        full: !!body.full,
+        noPull: !!body.no_pull,
+        noEmbed: !!body.no_embed,
+        dryRun: !!body.dry_run,
+      });
+      res.json({ ok: true, duration_ms: Date.now() - t0, result });
+    } catch (e) {
+      res.status(500).json({
+        ok: false,
+        error: e instanceof Error ? e.message : 'sync failed',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // POST /admin/api/dream — server-side dream cycle trigger (TIM-48)
+  //
+  // Why: `gbrain dream` (CLI) opens its own engine and would fight serve for
+  // the PGLite single-writer lock the moment its sync/embed/extract phases
+  // try to write. TIM-45 solved the same problem for the sync cron; this
+  // endpoint extends the pattern to the nightly maintenance cycle.
+  //
+  // The cron wrapper at gbrain/cron/dream.sh posts to this endpoint with the
+  // brain dir + optional phase override; the cycle runs on the engine that
+  // is already open in this process, with locks handled by core/cycle.ts.
+  //
+  // Auth: same bootstrap-or-GBRAIN_ADMIN_TOKEN Bearer as /admin/api/sync.
+  // ---------------------------------------------------------------------------
+  app.post('/admin/api/dream', express.json(), async (req: Request, res: Response) => {
+    if (!isValidBootstrapBearer(req.headers.authorization)) {
+      res.status(401).json({ error: 'Authorization: Bearer <bootstrap-or-admin-token> required' });
+      return;
+    }
+    try {
+      const body = (req.body ?? {}) as {
+        brain_dir?: string;
+        phase?: string;
+        phases?: string[];
+        dry_run?: boolean;
+        pull?: boolean;
+      };
+
+      // Resolve brain dir: explicit body wins, then engine config (matching
+      // src/commands/dream.ts:resolveBrainDir). We do NOT fall back to a
+      // findRepoRoot cwd-walk — same footgun-avoidance reasoning as the CLI.
+      let brainDir = body.brain_dir;
+      if (!brainDir) {
+        try {
+          const configured = await engine.getConfig('sync.repo_path');
+          if (configured) brainDir = configured;
+        } catch { /* config read failure → handled below */ }
+      }
+      if (!brainDir) {
+        res.status(400).json({
+          ok: false,
+          error: 'brain_dir not provided and sync.repo_path not configured',
+        });
+        return;
+      }
+
+      const cycleMod = await import('../core/cycle.ts');
+      const allPhases = cycleMod.ALL_PHASES;
+      type CyclePhase = typeof allPhases[number];
+      const rawPhases = body.phases ?? (body.phase ? [body.phase] : undefined);
+      let phases: CyclePhase[] | undefined;
+      if (rawPhases && rawPhases.length > 0) {
+        const bad = rawPhases.find(p => !(allPhases as readonly string[]).includes(p));
+        if (bad) {
+          res.status(400).json({
+            ok: false,
+            error: `Unknown phase "${bad}". Valid: ${allPhases.join(', ')}`,
+          });
+          return;
+        }
+        phases = rawPhases as CyclePhase[];
+      }
+
+      const t0 = Date.now();
+      const report = await cycleMod.runCycle(engine, {
+        brainDir,
+        dryRun: !!body.dry_run,
+        pull: !!body.pull,
+        phases,
+      });
+      res.json({ ok: true, duration_ms: Date.now() - t0, report });
+    } catch (e) {
+      res.status(500).json({
+        ok: false,
+        error: e instanceof Error ? e.message : 'dream failed',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // POST /admin/api/briefing-signals — bundle the four read-only signals the
+  // morning briefing renders (TIM-48).
+  //
+  // Why: briefing.sh used to fork four separate CLIs (gbrain salience /
+  // anomalies / stats / transcripts recent). Each one opens its own engine
+  // and races serve for the PGLite lock at 07:00. Bundling into a single
+  // admin HTTP call lets the wrapper render markdown without forking gbrain
+  // at all.
+  //
+  // Returns: { salience: [...], anomalies: [...], stats: {...},
+  //            transcripts: [...] }. Wrapper formats with jq.
+  // ---------------------------------------------------------------------------
+  app.post('/admin/api/briefing-signals', express.json(), async (req: Request, res: Response) => {
+    if (!isValidBootstrapBearer(req.headers.authorization)) {
+      res.status(401).json({ error: 'Authorization: Bearer <bootstrap-or-admin-token> required' });
+      return;
+    }
+    try {
+      const body = (req.body ?? {}) as {
+        salience_days?: number;
+        salience_limit?: number;
+        anomalies_since?: string;
+        anomalies_lookback_days?: number;
+        anomalies_sigma?: number;
+        transcripts_days?: number;
+        transcripts_limit?: number;
+      };
+
+      const t0 = Date.now();
+      const out: Record<string, unknown> = {};
+
+      // Each signal runs in its own try/catch so one slow/broken signal does
+      // not blank the entire briefing. The wrapper renders empty slots as
+      // "(no data)" placeholders.
+      try {
+        out.salience = await engine.getRecentSalience({
+          days: body.salience_days ?? 7,
+          limit: body.salience_limit ?? 10,
+        });
+      } catch (e) {
+        out.salience_error = e instanceof Error ? e.message : 'salience failed';
+        out.salience = [];
+      }
+
+      try {
+        out.anomalies = await engine.findAnomalies({
+          since: body.anomalies_since,
+          lookback_days: body.anomalies_lookback_days,
+          sigma: body.anomalies_sigma,
+        });
+      } catch (e) {
+        out.anomalies_error = e instanceof Error ? e.message : 'anomalies failed';
+        out.anomalies = [];
+      }
+
+      try {
+        out.stats = await engine.getStats();
+      } catch (e) {
+        out.stats_error = e instanceof Error ? e.message : 'stats failed';
+        out.stats = {};
+      }
+
+      try {
+        const { listRecentTranscripts } = await import('../core/transcripts.ts');
+        out.transcripts = await listRecentTranscripts(engine, {
+          days: body.transcripts_days ?? 1,
+          summary: true,
+          limit: body.transcripts_limit ?? 20,
+        });
+      } catch (e) {
+        out.transcripts_error = e instanceof Error ? e.message : 'transcripts failed';
+        out.transcripts = [];
+      }
+
+      res.json({ ok: true, duration_ms: Date.now() - t0, ...out });
+    } catch (e) {
+      res.status(500).json({
+        ok: false,
+        error: e instanceof Error ? e.message : 'briefing-signals failed',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // POST /admin/api/skillpack-check — in-process skillpack health gate (TIM-48)
+  //
+  // Why: the CLI version (src/commands/skillpack-check.ts) forks two child
+  // processes — `gbrain doctor --fast --json` and `gbrain apply-migrations
+  // --list`. apply-migrations runs a pre-flight engine.connect() and would
+  // contend with serve for the PGLite lock. Doctor runs file-only in --fast
+  // mode but spawning processes from cron under the same lock window is
+  // fragile. This endpoint computes both in-process and returns the same
+  // SkillpackReport shape the host agent already understands.
+  //
+  // Returns: { healthy: bool, summary, actions, doctor, migrations }
+  // with HTTP 200 when healthy, 200 with `healthy:false` when action is
+  // needed, and 500 only on internal errors (so cron can branch on
+  // response.healthy without re-parsing exit codes).
+  // ---------------------------------------------------------------------------
+  app.post('/admin/api/skillpack-check', express.json(), async (req: Request, res: Response) => {
+    if (!isValidBootstrapBearer(req.headers.authorization)) {
+      res.status(401).json({ error: 'Authorization: Bearer <bootstrap-or-admin-token> required' });
+      return;
+    }
+    try {
+      const t0 = Date.now();
+      const { doctorReportRemote } = await import('./doctor.ts');
+      const { loadCompletedMigrations } = await import('../core/preferences.ts');
+      const { migrations: migrationRegistry, compareVersions } = await import('./migrations/index.ts');
+
+      // Doctor: in-process, no subprocess fork.
+      let doctorBlock: unknown;
+      try {
+        const report = await doctorReportRemote(engine);
+        doctorBlock = { exit_code: report.status === 'unhealthy' ? 1 : 0, checks: report.checks };
+      } catch (e) {
+        doctorBlock = { error: `doctor failed: ${e instanceof Error ? e.message : String(e)}` };
+      }
+
+      // Migrations: replicate apply-migrations --list semantics from
+      // completed.jsonl + the registered migrations array. No subprocess,
+      // no engine.connect() pre-flight — just file + array math.
+      let migrationsBlock: unknown;
+      try {
+        const completed = loadCompletedMigrations();
+        // Group entries by version → resolve to a single status.
+        const byVersion = new Map<string, typeof completed>();
+        for (const e of completed) {
+          const list = byVersion.get(e.version) ?? [];
+          list.push(e);
+          byVersion.set(e.version, list);
+        }
+        const installed = VERSION.replace(/^v/, '').trim() || '0.0.0';
+        let applied = 0, pending = 0, partial = 0;
+        for (const m of migrationRegistry) {
+          if (compareVersions(m.version, installed) > 0) continue; // future
+          const entries = byVersion.get(m.version) ?? [];
+          if (entries.length === 0) { pending++; continue; }
+          if (entries.some(e => e.status === 'complete')) { applied++; continue; }
+          const latest = entries[entries.length - 1];
+          if (latest.status === 'retry') { pending++; continue; }
+          if (entries.some(e => e.status === 'partial')) { partial++; continue; }
+          pending++;
+        }
+        migrationsBlock = {
+          applied_count: applied,
+          pending_count: pending,
+          partial_count: partial,
+        };
+      } catch (e) {
+        migrationsBlock = {
+          error: `apply-migrations --list failed: ${e instanceof Error ? e.message : String(e)}`,
+        };
+      }
+
+      // Build the actions list using the same convention as the CLI's
+      // buildReport(): mine "Run: <cmd>" fragments out of check messages,
+      // flag pending/partial migrations.
+      const actions: string[] = [];
+      let healthy = true;
+
+      if (doctorBlock && typeof doctorBlock === 'object' && 'checks' in doctorBlock) {
+        const checks = (doctorBlock as { checks: Array<{ name: string; status: string; message: string }> }).checks;
+        for (const check of checks) {
+          if (check.status === 'fail') {
+            healthy = false;
+            const m = check.message.match(/Run:\s*(.+)$/);
+            if (m) actions.push(m[1].trim());
+            else actions.push(`[${check.name}] ${check.message}`);
+          } else if (check.status === 'warn') {
+            const m = check.message.match(/Run:\s*(.+)$/);
+            if (m && !actions.includes(m[1].trim())) actions.push(m[1].trim());
+          }
+        }
+      } else if (doctorBlock && typeof doctorBlock === 'object' && 'error' in doctorBlock) {
+        healthy = false;
+        actions.push('Investigate doctor failure: ' + (doctorBlock as { error: string }).error);
+      }
+
+      if (migrationsBlock && typeof migrationsBlock === 'object' && 'applied_count' in migrationsBlock) {
+        const m = migrationsBlock as unknown as { pending_count: number; partial_count: number };
+        if (m.pending_count > 0 || m.partial_count > 0) {
+          healthy = false;
+          const action = 'gbrain apply-migrations --yes';
+          if (!actions.includes(action)) actions.unshift(action);
+        }
+      } else if (migrationsBlock && typeof migrationsBlock === 'object' && 'error' in migrationsBlock) {
+        healthy = false;
+        actions.push('Investigate apply-migrations failure: ' + (migrationsBlock as { error: string }).error);
+      }
+
+      const summary = healthy
+        ? 'gbrain skillpack healthy'
+        : `gbrain skillpack needs attention: ${actions.length} action(s) — ${actions[0]}`;
+
+      res.json({
+        ok: true,
+        duration_ms: Date.now() - t0,
+        version: VERSION,
+        ts: new Date().toISOString(),
+        healthy,
+        summary,
+        actions,
+        doctor: doctorBlock,
+        migrations: migrationsBlock,
+      });
+    } catch (e) {
+      res.status(500).json({
+        ok: false,
+        error: e instanceof Error ? e.message : 'skillpack-check failed',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // POST /admin/api/tool-call — admin-token gated query/search/list path (TIM-53)
+  //
+  // Why: agent CLI sessions can't acquire the PGLite writer lock while serve
+  // holds it (TIM-22/TIM-45), so `gbrain query`/`search`/`list` open a fresh
+  // empty in-process pglite and return "No pages found". The MCP path at
+  // /mcp works but is OAuth-gated; minting a token from a CLI session is too
+  // many round-trips for daily supervised review. This shim wraps the same
+  // dispatchToolCall the MCP handler uses, gated by the bootstrap-or-admin
+  // bearer that already protects /admin/api/{sync,dream,briefing-signals}.
+  //
+  // Auth: `Authorization: Bearer <bootstrap-or-GBRAIN_ADMIN_TOKEN>` (same as
+  // TIM-45's /admin/api/sync). Bypasses OAuth scope enforcement entirely —
+  // the admin token is full-trust, same as a local CLI invocation.
+  //
+  // Body: { tool: string, params?: object, source_id?: string }
+  //   tool       — operation name (e.g. "query", "search", "list_pages",
+  //                "list_jobs", "takes_list"). See GET /admin/api/tools
+  //                for the live list.
+  //   params     — operation params (forwarded to the operation handler).
+  //   source_id  — federated source scope. Defaults to GBRAIN_SOURCE,
+  //                then GBRAIN_LEGACY_DEFAULT_SOURCE (TIM-89), then
+  //                'default'. For single-source brains, set the env var
+  //                and omit source_id from the request body.
+  //
+  // Returns: the unwrapped operation result on success (parsed JSON, not the
+  // MCP { content: [{ type: 'text', text }] } envelope). On error, HTTP 4xx/5xx
+  // with `{ ok: false, error, message }`.
+  // ---------------------------------------------------------------------------
+  app.post('/admin/api/tool-call', express.json({ limit: '4mb' }), async (req: Request, res: Response) => {
+    if (!isValidBootstrapBearer(req.headers.authorization)) {
+      res.status(401).json({ error: 'Authorization: Bearer <bootstrap-or-admin-token> required' });
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      tool?: string;
+      params?: Record<string, unknown>;
+      source_id?: string;
+    };
+    if (!body.tool || typeof body.tool !== 'string') {
+      res.status(400).json({ ok: false, error: 'invalid_request', message: 'body.tool is required' });
+      return;
+    }
+    if (body.params !== undefined && (typeof body.params !== 'object' || Array.isArray(body.params))) {
+      res.status(400).json({ ok: false, error: 'invalid_request', message: 'body.params must be an object' });
+      return;
+    }
+    // TIM-89: honor GBRAIN_LEGACY_DEFAULT_SOURCE as the final fallback
+    // before 'default' so single-source brains (e.g. timelycare-vault)
+    // route admin tool-call to the right source when callers omit source_id.
+    // Mirrors the OAuth-legacy-bearer path in oauth-provider.ts:608 (TIM-51).
+    // Without this, /admin/api/tool-call silently dispatched to the empty
+    // 'default' source and returned hits from there — the partial-success
+    // failure mode that cost ~30 min of TIM-87 heartbeat thrash.
+    const sourceId =
+      body.source_id ||
+      process.env.GBRAIN_SOURCE ||
+      process.env.GBRAIN_LEGACY_DEFAULT_SOURCE ||
+      'default';
+    const t0 = Date.now();
+    try {
+      // remote:false matches local CLI trust (no scope enforcement, no
+      // takes_holders filter). The admin bearer is the trust boundary.
+      const result = await dispatchToolCall(engine, body.tool, body.params, {
+        remote: false,
+        sourceId,
+        logger: {
+          info: (msg: string) => console.error(`[admin tool-call info] ${msg}`),
+          warn: (msg: string) => console.error(`[admin tool-call warn] ${msg}`),
+          error: (msg: string) => console.error(`[admin tool-call error] ${msg}`),
+        },
+      });
+      const text = result.content[0]?.text ?? 'null';
+      let payload: unknown;
+      try { payload = JSON.parse(text); } catch { payload = text; }
+      if (result.isError) {
+        res.status(400).json({ ok: false, duration_ms: Date.now() - t0, tool: body.tool, error: payload });
+        return;
+      }
+      res.json({ ok: true, duration_ms: Date.now() - t0, tool: body.tool, result: payload });
+    } catch (e) {
+      res.status(500).json({
+        ok: false,
+        duration_ms: Date.now() - t0,
+        tool: body.tool,
+        error: 'internal_error',
+        message: e instanceof Error ? e.message : 'tool-call failed',
+      });
+    }
+  });
+
+  // GET /admin/api/tools — discoverability for the tool-call endpoint.
+  // Returns the same operation list the MCP tools/list handler would, minus
+  // localOnly ops (which fail through the dispatchToolCall path anyway).
+  app.get('/admin/api/tools', async (req: Request, res: Response) => {
+    if (!isValidBootstrapBearer(req.headers.authorization)) {
+      res.status(401).json({ error: 'Authorization: Bearer <bootstrap-or-admin-token> required' });
+      return;
+    }
+    res.json({
+      ok: true,
+      tools: operations
+        .filter(op => !op.localOnly)
+        .map(op => ({
+          name: op.name,
+          description: op.description,
+          params: Object.fromEntries(
+            Object.entries(op.params).map(([k, v]) => [k, paramDefToSchema(v)]),
+          ),
+          required: Object.entries(op.params).filter(([, v]) => v.required).map(([k]) => k),
+          scope: op.scope || 'read',
+        })),
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -2119,9 +2593,106 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
   );
 
   // ---------------------------------------------------------------------------
+  // TIM-62: graceful shutdown
+  // ---------------------------------------------------------------------------
+  // serve-http historically shipped no SIGTERM/SIGINT handler. Under PGLite
+  // that meant every restart left the WAL in an inconsistent state — the
+  // WASM Postgres held in-memory buffers that were never flushed and the
+  // on-disk DB came back partially-applied (see TIM-45 / TIM-53 incident
+  // memories: "EVERY SIGTERM corrupts WAL, even from idle"). Wire a
+  // best-effort engine.disconnect() onto both signals so the brain DB
+  // closes through PGlite.close() instead of Bun's default abort-on-signal
+  // path. Future restarts can `systemctl restart` / `kill PID` safely;
+  // the THIS restart still happens via SIGKILL because the running process
+  // predates this handler.
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.error(`[serve-http] received ${signal}, closing engine...`);
+    try {
+      const anyEngine = engine as unknown as { disconnect?: () => Promise<void>; close?: () => Promise<void> };
+      if (typeof anyEngine.disconnect === 'function') {
+        await Promise.race([
+          anyEngine.disconnect(),
+          new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+        ]);
+      } else if (typeof anyEngine.close === 'function') {
+        await Promise.race([
+          anyEngine.close(),
+          new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+        ]);
+      }
+      console.error('[serve-http] engine closed cleanly');
+    } catch (e) {
+      console.error('[serve-http] engine close error:', e);
+    }
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+  process.on('SIGINT', () => { void shutdown('SIGINT'); });
+
+  // ---------------------------------------------------------------------------
   // Start server
   // ---------------------------------------------------------------------------
   const clientCount = await sql`SELECT count(*)::int as count FROM oauth_clients`;
+
+  // ---------------------------------------------------------------------------
+  // TIM-94: out-of-band liveness watchdog.
+  //
+  // If the dream-cycle wedges (as it did on 2026-06-12 in resolve_symbol_edges),
+  // the event loop may still spin but the HTTP server stops responding.
+  // Poll probeLiveness() every WATCHDOG_INTERVAL_MS from an async interval;
+  // if WATCHDOG_FAIL_THRESHOLD consecutive probes fail, emit a diagnostic and
+  // call process.exit(1) so autostart.sh restarts within seconds instead of days.
+  // ---------------------------------------------------------------------------
+  const WATCHDOG_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes between probes
+  const WATCHDOG_FAIL_THRESHOLD = 3;           // 15 minutes of failure → exit
+  const engineName = config.engine || 'pglite';
+
+  let watchdogFailCount = 0;
+  let watchdogLastOk = Date.now();
+  const watchdogTimer = setInterval(async () => {
+    // Skip probe while shuttingDown — we've already decided to exit.
+    if (shuttingDown) return;
+    try {
+      const probe = await probeLiveness(sql, engineName, VERSION, HEALTH_TIMEOUT_MS);
+      if (probe.ok) {
+        watchdogFailCount = 0;
+        watchdogLastOk = Date.now();
+      } else {
+        watchdogFailCount += 1;
+        const staleSec = ((Date.now() - watchdogLastOk) / 1000).toFixed(0);
+        console.error(
+          `[watchdog] liveness probe FAILED (${watchdogFailCount}/${WATCHDOG_FAIL_THRESHOLD}):` +
+          ` ${probe.body.error_description} — last_ok_s=${staleSec}`,
+        );
+        if (watchdogFailCount >= WATCHDOG_FAIL_THRESHOLD) {
+          console.error(
+            `[watchdog] ${WATCHDOG_FAIL_THRESHOLD} consecutive failures (${staleSec}s stale) — exiting for autostart recovery`,
+          );
+          clearInterval(watchdogTimer);
+          process.exit(1);
+        }
+      }
+    } catch (e) {
+      watchdogFailCount += 1;
+      const staleSec = ((Date.now() - watchdogLastOk) / 1000).toFixed(0);
+      console.error(
+        `[watchdog] probe threw (${watchdogFailCount}/${WATCHDOG_FAIL_THRESHOLD}): ${e instanceof Error ? e.message : e} — last_ok_s=${staleSec}`,
+      );
+      if (watchdogFailCount >= WATCHDOG_FAIL_THRESHOLD) {
+        console.error(`[watchdog] fatal: exiting for autostart recovery`);
+        clearInterval(watchdogTimer);
+        process.exit(1);
+      }
+    }
+  }, WATCHDOG_INTERVAL_MS);
+  // Don't keep the process alive just for the watchdog — autostart is the safety net.
+  if (typeof (watchdogTimer as unknown as { unref?: () => void }).unref === 'function') {
+    (watchdogTimer as unknown as { unref: () => void }).unref();
+  }
+  console.error(`[watchdog] started: probe every ${WATCHDOG_INTERVAL_MS / 60000}min, exit after ${WATCHDOG_FAIL_THRESHOLD} failures`);
 
   app.listen(port, bind, () => {
     console.error(`

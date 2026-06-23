@@ -955,6 +955,7 @@ async function runPhaseExtract(
   brainDir: string,
   dryRun: boolean,
   changedSlugs?: string[],
+  sourceId?: string,
   signal?: AbortSignal,
 ): Promise<PhaseResult> {
   try {
@@ -971,29 +972,66 @@ async function runPhaseExtract(
         details: { dryRun: true, reason: 'no_dry_run_support' },
       };
     }
+    // TIM-59: refuse silent zero-walk when the link graph is empty.
+    // The dream-extract zero-walk regression: an out-of-band cron sync
+    // drains git ahead of dream, so dream's own sync (when run) returns
+    // pagesAffected=[] (empty defined array). Treating that as "incremental
+    // queue of length 0" makes extract walk 0 slugs even though pages
+    // exist and links is empty — link_coverage stays at 0 forever.
+    // Belt-and-suspenders for the dream.sh sync exclusion: if we're handed
+    // an empty defined queue but the source has pages and no links
+    // originating from it, fall back to a full walk.
+    // Note: the link-count query JOINs via from_page_id rather than the
+    // (non-existent) links.origin_source_id column suggested in TIM-60's
+    // spec — in this schema origin_source_id is only a VALUES alias used
+    // during batch insert.
+    let effectiveSlugs = changedSlugs;
+    if (effectiveSlugs && effectiveSlugs.length === 0 && sourceId) {
+      const pageRow = await engine.executeRaw<{ n: string }>(
+        `SELECT COUNT(*) AS n FROM pages WHERE source_id = $1 AND deleted_at IS NULL`,
+        [sourceId],
+      );
+      const linkRow = await engine.executeRaw<{ n: string }>(
+        `SELECT COUNT(*) AS n FROM links l
+           JOIN pages p ON p.id = l.from_page_id
+          WHERE p.source_id = $1`,
+        [sourceId],
+      );
+      const pageCount = parseInt(pageRow[0]?.n ?? '0', 10);
+      const linkCount = parseInt(linkRow[0]?.n ?? '0', 10);
+      if (pageCount > 0 && linkCount === 0) {
+        effectiveSlugs = undefined;
+      }
+    }
     // Incremental path: if sync told us which slugs changed, only extract those.
     // On a 54K-page brain this turns a 10-minute full walk into a sub-second pass.
+    // TIM-51: thread sourceId so the addLinksBatch / addTimelineEntriesBatch
+    // JOINs find the actual page rows (which live under e.g. 'timelycare-vault'),
+    // not the default-source synthetic rows that don't exist for this brain.
+    // Without this every extract phase silently wrote 0 edges and 0 timeline
+    // entries — link_coverage and timeline_coverage stayed at 0 forever.
     const result = await runExtractCore(engine, {
       mode: 'all',
       dir: brainDir,
-      slugs: changedSlugs,  // undefined = full walk (first run / manual)
+      slugs: effectiveSlugs,  // undefined = full walk (first run / manual)
+      sourceId,
       signal,
     });
     const linksCreated = result?.links_created ?? 0;
     const timelineCreated = result?.timeline_entries_created ?? 0;
-    const incremental = changedSlugs !== undefined;
+    const incremental = effectiveSlugs !== undefined;
     return {
       phase: 'extract',
       status: 'ok',
       duration_ms: 0,
-      summary: incremental
-        ? `${linksCreated} link(s), ${timelineCreated} timeline entries (incremental: ${changedSlugs.length} slugs)`
+      summary: effectiveSlugs !== undefined
+        ? `${linksCreated} link(s), ${timelineCreated} timeline entries (incremental: ${effectiveSlugs.length} slugs)`
         : `${linksCreated} link(s), ${timelineCreated} timeline entries`,
       details: {
         linksCreated, timelineCreated,
         pages_processed: result?.pages_processed ?? 0,
         incremental,
-        ...(incremental ? { slugs_targeted: changedSlugs.length } : {}),
+        ...(effectiveSlugs !== undefined ? { slugs_targeted: effectiveSlugs.length } : {}),
       },
     };
   } catch (e) {
@@ -1134,8 +1172,24 @@ async function runPhaseResolveSymbolEdges(
     let totalResolved = 0;
     let totalAmbiguous = 0;
     let totalUnmatched = 0;
+    // TIM-94: per-batch progress so a wedge leaves a visible last-walked chunk in the log.
+    const phaseStart = Date.now();
+    let lastProgressAt = Date.now();
     for (const s of sources) {
-      const stats = await resolveSymbolEdgesIncremental(engine, { sourceId: s.id });
+      const stats = await resolveSymbolEdgesIncremental(engine, {
+        sourceId: s.id,
+        onProgress: (ps) => {
+          const now = Date.now();
+          const batchMs = now - lastProgressAt;
+          lastProgressAt = now;
+          const elapsedS = ((now - phaseStart) / 1000).toFixed(1);
+          console.error(
+            `[resolve_symbol_edges] source=${s.id} chunks_walked=${ps.chunks_walked} batches=${ps.batches}` +
+            ` edges_examined=${ps.edges_examined} resolved=${ps.edges_resolved}` +
+            ` batch_ms=${batchMs} elapsed_s=${elapsedS}`,
+          );
+        },
+      });
       totalChunks += stats.chunks_walked;
       totalResolved += stats.edges_resolved;
       totalAmbiguous += stats.edges_ambiguous;
@@ -1706,7 +1760,13 @@ export async function runCycle(
         // If sync didn't run (phases exclude it) or failed, syncPagesAffected
         // is undefined → extract falls back to full walk (safe default).
         progress.start('cycle.extract');
-        const { result, duration_ms } = await timePhase(() => runPhaseExtract(engine, brainDir, dryRun, syncPagesAffected, opts.signal));
+        // TIM-51: pass the resolved cycleSourceId so addLinksBatch /
+        // addTimelineEntriesBatch JOINs hit the right page rows (e.g.
+        // 'timelycare-vault'), not the synthetic 'default' source. Reuses the
+        // cycleSourceId computed once at runCycle entry (same as extract_facts
+        // / extract_anchors below), honoring opts.sourceId precedence.
+        // #1737: keep threading opts.signal so extract aborts cooperatively.
+        const { result, duration_ms } = await timePhase(() => runPhaseExtract(engine, brainDir, dryRun, syncPagesAffected, cycleSourceId, opts.signal));
         result.duration_ms = duration_ms;
         phaseResults.push(result);
         progress.finish();
